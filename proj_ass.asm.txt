@@ -1,0 +1,526 @@
+.MODEL SMALL
+.STACK 100H
+.DATA
+    SECONDS DB ?
+    MINUTES DB ?
+    HOURS DB ?
+    LAST_SECOND DB 0FFH
+    
+    EXIT DB 'Press T or t to display count down timer, Press any other key to exit..$'
+
+    ; Digits 0-9: 5 rows each, 6 bytes per row (5 chars + '$'), 30 bytes per digit
+    DIG0 DB ' ### $', '#   #$', '#   #$', '#   #$', ' ### $'
+    DIG1 DB '  #  $', ' ##  $', '  #  $', '  #  $', ' ### $'
+    DIG2 DB ' ### $', '#   #$', '  ## $', ' #   $', '#####$'
+    DIG3 DB ' ### $', '#   #$', '  ## $', '#   #$', ' ### $'
+    DIG4 DB '#   #$', '#   #$', '#####$', '    #$', '    #$'
+    DIG5 DB '#####$', '#    $', '#### $', '    #$', '#### $'
+    DIG6 DB ' ### $', '#    $', '#### $', '#   #$', ' ### $'
+    DIG7 DB '#####$', '    #$', '   # $', '  #  $', '  #  $'
+    DIG8 DB ' ### $', '#   #$', ' ### $', '#   #$', ' ### $'
+    DIG9 DB ' ### $', '#   #$', ' ####$', '    #$', ' ### $'
+
+    ; Colon ':': 5 rows, 4 bytes per row (3 chars + '$')
+    COL_SEP DB '   $', ' # $', '   $', ' # $', '   $'
+
+    ROW_POS DB 8
+    COL_POS DB 18
+    CUR_NUM DB 0
+
+    REM_HOUR DB 0
+    REM_MIN  DB 0
+    REM_SEC  DB 0
+    MSG_DONE DB 'New Hour Reached!$'
+    MODE DB 0 ; 0 => CURRENT TIME, 1 => COUNTDOWN
+    DISP_H DB 0
+    DISP_M DB 0
+    DISP_S DB 0
+    MSG_BLANK DB '                 $'      ;remove the msg of finishing countdown timer
+    MINUS_SIGN DB '-$'
+    MINUS_BLANK DB ' $'
+
+    LABEL_TIME      DB 'Current Time           $'
+    LABEL_COUNTDOWN DB 'Countdown to Next Hour $'
+    COLOR_TIME   DB 0DH
+    COLOR_CD     DB 0EH
+    ACTIVE_COLOR DB 0DH
+    ALARM_PLAYED DB 0
+
+.CODE
+MAIN PROC FAR
+    MOV AX, @data
+    MOV DS, AX
+
+    ; Set 80x25 text mode and clear screen with black bg + light magenta fg
+    MOV AH, 00H
+    MOV AL, 03H
+    INT 10H
+
+    MOV AH, 06H
+    MOV AL, 00H
+    MOV BH, 0DH
+    MOV CH, 0
+    MOV CL, 0
+    MOV DH, 24
+    MOV DL, 79
+    INT 10H
+
+    ; Hide blinking text cursor
+    MOV AH, 01H
+    MOV CH, 20H
+    MOV CL, 00H
+    INT 10H
+
+    ;CURSOR_POS  row => DH=0, col => DL=0
+    MOV DH, 0
+    MOV DL, 0
+    CALL CURSOR             ;(155-165)
+
+LOOP_MAIN:
+    ; Exit immediately if any key is pressed
+    MOV AH, 01H
+    INT 16H
+    JZ NO_PRESSED       ;ZF=1           (101-129)
+
+    MOV AH, 00H
+    INT 16H
+
+    CMP AL, 'T'
+    JE TOGGLE_MODE
+    CMP AL, 't'
+    JE TOGGLE_MODE
+
+    JMP Bye
+
+TOGGLE_MODE:
+    XOR MODE, 1
+    MOV LAST_SECOND, 0FFH
+    JMP LOOP_MAIN
+
+NO_PRESSED:
+    ; Redraw clock only when seconds change
+    CALL TIME           ;(211-227)
+    MOV AL, SECONDS
+    CMP AL, LAST_SECOND
+    JE LOOP_MAIN
+
+    MOV LAST_SECOND, AL
+
+    CMP MODE, 1
+    JE COUNTDOWN_MODE       ;(131-148)
+
+    MOV AL, COLOR_TIME      ;MODE=0
+    MOV ACTIVE_COLOR, AL
+    MOV ALARM_PLAYED, 0
+
+    CALL WRITE_LABEL        ;(418-449)
+    CALL WRITE_EXIT         ;(451-469)
+
+    MOV AL, HOURS
+    MOV DISP_H, AL
+    MOV AL, MINUTES
+    MOV DISP_M, AL
+    MOV AL, SECONDS
+    MOV DISP_S, AL
+    CALL CLEAR_DONE_MSG        ;371-381
+    CALL CLEAR_MINUS            ;403-416
+    CALL CLOCK                  ;264-326
+    JMP LOOP_MAIN
+
+COUNTDOWN_MODE:
+    MOV AL, COLOR_CD
+    MOV ACTIVE_COLOR, AL
+
+    CALL WRITE_LABEL        ;(418-449)
+    CALL WRITE_EXIT         ;(451-469)
+
+    CALL CALC_COUNTDOWN
+    MOV AL, REM_HOUR
+    MOV DISP_H, AL
+    MOV AL, REM_MIN
+    MOV DISP_M, AL
+    MOV AL, REM_SEC
+    MOV DISP_S, AL
+    CALL DRAW_MINUS     ;383-401
+    CALL CLOCK          ;264-326
+    CALL CHECK_DONE
+    JMP LOOP_MAIN
+
+Bye:
+    MOV AX, 4C00H
+    INT 21H
+MAIN ENDP
+
+CURSOR PROC NEAR
+    ; Move cursor to DH (row), DL (col)
+    PUSH BX
+    PUSH AX
+    MOV AH, 02H  
+    MOV BH, 00H
+    INT 10H
+    POP AX
+    POP BX
+    RET
+CURSOR ENDP
+
+PRINT PROC NEAR
+    ; Print '$'-terminated string at DX
+    PUSH AX
+    MOV AH, 09H
+    INT 21H
+    POP AX
+    RET
+PRINT ENDP
+
+DRAW_ATTR_ROW PROC NEAR
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH DX
+    PUSH SI
+
+    MOV DH, ROW_POS
+    MOV DL, COL_POS
+
+ATTR_ROW_LOOP:
+    MOV AL, [SI]
+    CMP AL, '$'
+    JE ATTR_ROW_DONE
+
+    CALL CURSOR
+    MOV AH, 09H
+    MOV BH, 00H
+    MOV BL, ACTIVE_COLOR
+    MOV CX, 1
+    INT 10H
+
+    INC DL
+    INC SI
+    JMP ATTR_ROW_LOOP
+
+ATTR_ROW_DONE:
+    POP SI
+    POP DX
+    POP CX
+    POP BX
+    POP AX
+    RET
+DRAW_ATTR_ROW ENDP
+
+TIME PROC NEAR
+    ; Read system time into HOURS, MINUTES, SECONDS
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH DX
+    MOV AH, 2CH
+    INT 21H
+    MOV HOURS, CH
+    MOV MINUTES, CL
+    MOV SECONDS, DH
+    POP DX
+    POP CX
+    POP BX
+    POP AX
+    RET
+TIME ENDP
+
+CALC_COUNTDOWN PROC NEAR
+    PUSH AX
+
+    MOV REM_HOUR, 0
+
+    CMP SECONDS, 0
+    JNE SEC_NOT_ZERO
+
+    MOV REM_SEC, 0
+
+    CMP MINUTES, 0
+    JE MIN_IS_ZERO
+    MOV AL, 60
+    SUB AL, MINUTES
+    MOV REM_MIN, AL
+    JMP DONE_CALC
+
+MIN_IS_ZERO:
+    MOV REM_MIN, 0
+    JMP DONE_CALC
+
+SEC_NOT_ZERO:
+    MOV AL, 60
+    SUB AL, SECONDS
+    MOV REM_SEC, AL
+
+    MOV AL, 59
+    SUB AL, MINUTES
+    MOV REM_MIN, AL
+
+DONE_CALC:
+    POP AX
+    RET
+CALC_COUNTDOWN ENDP
+
+CLOCK PROC NEAR
+    ; Preserve registers across loop calls
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH DX
+    PUSH SI
+
+    ; Hours: tens at col 18, units at col 24
+    MOV AL, DISP_H
+    MOV AH, 0
+    MOV BL, 10
+    DIV BL
+    PUSH AX
+    MOV CUR_NUM, AL         ;AL => TENS, AH => ONES
+    MOV COL_POS, 18
+    CALL DRAW_DIGIT
+    POP AX
+    MOV CUR_NUM, AH
+    MOV COL_POS, 24
+    CALL DRAW_DIGIT
+
+    MOV COL_POS, 30
+    CALL DRAW_COLON
+
+    ; Minutes: tens at col 34, units at col 40
+    MOV AL, DISP_M
+    MOV AH, 0
+    MOV BL, 10
+    DIV BL
+    PUSH AX
+    MOV CUR_NUM, AL
+    MOV COL_POS, 34
+    CALL DRAW_DIGIT
+    POP AX
+    MOV CUR_NUM, AH
+    MOV COL_POS, 40
+    CALL DRAW_DIGIT
+
+    MOV COL_POS, 46
+    CALL DRAW_COLON
+
+    ; Seconds: tens at col 50, units at col 56
+    MOV AL, DISP_S
+    MOV AH, 0
+    MOV BL, 10
+    DIV BL
+    PUSH AX
+    MOV CUR_NUM, AL
+    MOV COL_POS, 50
+    CALL DRAW_DIGIT
+    POP AX
+    MOV CUR_NUM, AH
+    MOV COL_POS, 56
+    CALL DRAW_DIGIT
+
+    POP SI
+    POP DX
+    POP CX
+    POP BX
+    POP AX
+    RET
+CLOCK ENDP
+
+CHECK_DONE PROC NEAR
+    PUSH CX
+    PUSH DX
+    CMP REM_HOUR, 0
+    JNE NOT_DONE_YET
+    CMP REM_MIN, 0
+    JNE NOT_DONE_YET
+    CMP REM_SEC, 0
+    JNE NOT_DONE_YET
+
+    MOV DH, 15
+    MOV DL, 30
+    CALL CURSOR
+    LEA DX, MSG_DONE
+    CALL PRINT
+
+    MOV ROW_POS, 15
+    MOV COL_POS, 30
+    MOV SI, OFFSET MSG_DONE
+    CALL DRAW_ATTR_ROW
+
+    CMP ALARM_PLAYED, 0
+    JNE SKIP_BEEP
+    MOV CX, 3
+BEEP_LOOP:
+    MOV AH, 02H
+    MOV DL, 07H    ;bell character
+    INT 21H
+    LOOP BEEP_LOOP
+    MOV ALARM_PLAYED, 1
+SKIP_BEEP:
+    JMP DONE_CHECK
+
+NOT_DONE_YET:
+    CALL CLEAR_DONE_MSG
+    MOV ALARM_PLAYED, 0
+
+DONE_CHECK:
+    POP DX
+    POP CX
+    RET
+CHECK_DONE ENDP
+
+CLEAR_DONE_MSG PROC NEAR
+    PUSH DX
+    MOV DH, 15
+    MOV DL, 30
+    CALL CURSOR
+    LEA DX, MSG_BLANK
+    CALL PRINT
+
+    POP DX
+    RET
+CLEAR_DONE_MSG ENDP
+
+DRAW_MINUS PROC NEAR
+    PUSH AX
+    PUSH DX
+
+    MOV DH, 10    ;row:10, col:14
+    MOV DL, 14
+    CALL CURSOR
+    LEA DX, MINUS_SIGN
+    CALL PRINT
+
+    MOV ROW_POS, 10
+    MOV COL_POS, 14
+    MOV SI, OFFSET MINUS_SIGN
+    CALL DRAW_ATTR_ROW
+
+    POP DX
+    POP AX
+    RET
+DRAW_MINUS ENDP
+
+CLEAR_MINUS PROC NEAR
+    PUSH AX
+    PUSH DX
+
+    MOV DH, 10
+    MOV DL, 14
+    CALL CURSOR
+    LEA DX, MINUS_BLANK
+    CALL PRINT
+
+    POP DX
+    POP AX
+    RET
+CLEAR_MINUS ENDP
+
+WRITE_LABEL PROC NEAR
+    PUSH AX
+    PUSH DX
+
+    MOV DH, 5
+    MOV DL, 28
+    CALL CURSOR
+
+    CMP MODE, 1
+    JE SHOW_CD_LABEL
+
+    LEA DX, LABEL_TIME
+    CALL PRINT
+    MOV ROW_POS, 5
+    MOV COL_POS, 28
+    MOV SI, OFFSET LABEL_TIME
+    CALL DRAW_ATTR_ROW      ;(176-209)
+    JMP DONE_LABEL
+
+SHOW_CD_LABEL:
+    LEA DX, LABEL_COUNTDOWN
+    CALL PRINT
+    MOV ROW_POS, 5
+    MOV COL_POS, 28
+    MOV SI, OFFSET LABEL_COUNTDOWN
+    CALL DRAW_ATTR_ROW
+
+DONE_LABEL:
+    POP DX
+    POP AX
+    RET
+WRITE_LABEL ENDP
+
+WRITE_EXIT PROC NEAR
+    PUSH AX
+    PUSH DX
+
+    MOV DH, 24
+    MOV DL, 2
+    CALL CURSOR
+    LEA DX, EXIT
+    CALL PRINT
+
+    MOV ROW_POS, 24
+    MOV COL_POS, 2
+    MOV SI, OFFSET EXIT
+    CALL DRAW_ATTR_ROW
+
+    POP DX
+    POP AX
+    RET
+WRITE_EXIT ENDP
+
+DRAW_DIGIT PROC NEAR
+    ; Draw 5 rows of CUR_NUM starting at ROW_POS=8, COL_POS
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH DX
+    PUSH SI
+
+    MOV AL, CUR_NUM
+    MOV BL, 30          ;AS EVERY DIGIT IS 30B
+    MUL BL
+    LEA SI, DIG0
+    ADD SI, AX
+
+    MOV ROW_POS, 8
+    MOV CX, 5           ;AS EVERY DIGIT HAS 5 ROWS
+
+DIGIT_LOOP:
+    CALL DRAW_ATTR_ROW
+
+    ADD SI, 6           ;;AS EVERY ROW IS 6B
+    INC ROW_POS
+    LOOP DIGIT_LOOP
+
+    POP SI
+    POP DX
+    POP CX
+    POP BX
+    POP AX
+    RET
+DRAW_DIGIT ENDP
+
+DRAW_COLON PROC NEAR
+    ; Draw 5 rows of colon ':' starting at ROW_POS=8, COL_POS
+    PUSH AX
+    PUSH CX
+    PUSH DX
+    PUSH SI
+    LEA SI, COL_SEP
+    MOV ROW_POS, 8
+    MOV CX, 5
+
+COLON_LOOP:
+    CALL DRAW_ATTR_ROW
+
+    ADD SI, 4
+    INC ROW_POS
+    LOOP COLON_LOOP
+
+    POP SI
+    POP DX
+    POP CX
+    POP AX
+    RET
+DRAW_COLON ENDP
+
+END MAIN
